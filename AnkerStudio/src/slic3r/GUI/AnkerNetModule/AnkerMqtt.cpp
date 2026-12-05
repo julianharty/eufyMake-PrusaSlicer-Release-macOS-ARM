@@ -112,25 +112,36 @@ void appendString(std::vector<uint8_t>& out, const std::string& s)
 
 namespace mqttframe {
 
+// Header length of an "MA" frame, from the format byte at offset 6. 0 = unknown format.
+static int headerLength(const std::string& frame)
+{
+    if (frame.size() < 7)
+        return 0;
+    switch (static_cast<uint8_t>(frame[6])) {
+    case 2: return 64; // M5: time + device GUID + padding after the 12 common bytes
+    case 1: return 24; // M5C: 12 bytes of padding after the 12 common bytes
+    default: return 0;
+    }
+}
+
 std::string decode(const std::string& frame, const std::string& keyHex)
 {
-    if (frame.size() < 65)
+    // The printer model decides the header length (offset 6), so a frame is at least
+    // the shorter header + one AES block + the checksum byte.
+    const size_t hdr = static_cast<size_t>(headerLength(frame));
+    if (hdr == 0 || frame.size() < hdr + 16 + 1)
         return "";
     if (xor_all(frame) != 0)
         return ""; // checksum mismatch (last byte should make total XOR 0)
 
     std::string p = frame.substr(0, frame.size() - 1); // strip checksum byte
-    if (p.size() < 64)
-        return "";
     if (static_cast<uint8_t>(p[0]) != 'M' || static_cast<uint8_t>(p[1]) != 'A')
-        return "";
-    if (static_cast<uint8_t>(p[6]) != 2)
         return "";
 
     std::string key = unhex(keyHex);
     if (key.empty())
         return "";
-    return aes_cbc(false, key, "3DPrintAnkerMake", p.substr(64));
+    return aes_cbc(false, key, "3DPrintAnkerMake", p.substr(hdr));
 }
 
 std::string encode(const std::string& json, const std::string& keyHex, const std::string& guid)

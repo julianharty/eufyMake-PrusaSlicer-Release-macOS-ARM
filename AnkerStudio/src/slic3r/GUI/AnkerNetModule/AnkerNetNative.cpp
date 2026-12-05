@@ -1450,8 +1450,11 @@ void AnkerNetNativeImpl::onMqttMessage(const std::string& topic, const std::stri
 
     std::string json = mqttframe::decode(payload, dev->mqttKey);
     if (json.empty()) {
-        std::fprintf(stderr, "[AnkerNetNative] MQTT decode failed sn=%s topic=%s bytes=%zu\n",
-            sn.c_str(), topic.c_str(), payload.size());
+        // format = header byte 6 (2 = M5, 1 = M5C); an unfamiliar value here means a
+        // frame layout mqttframe::decode does not know yet.
+        std::fprintf(stderr, "[AnkerNetNative] MQTT decode failed sn=%s topic=%s bytes=%zu format=%d\n",
+            sn.c_str(), topic.c_str(), payload.size(),
+            payload.size() > 6 ? static_cast<int>(static_cast<unsigned char>(payload[6])) : -1);
         return;
     }
 

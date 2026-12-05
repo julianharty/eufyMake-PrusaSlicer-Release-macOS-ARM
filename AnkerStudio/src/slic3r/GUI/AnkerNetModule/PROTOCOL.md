@@ -135,10 +135,12 @@ command itself.
 
 ### Frame format ("MA" packet)
 
-Every MQTT publish/notice payload is a binary "MA" frame: a 64-byte header, then an
-AES-CBC-encrypted JSON payload, then a single trailing XOR-checksum byte.
+Every MQTT publish/notice payload is a binary "MA" frame: a header, then an
+AES-CBC-encrypted JSON payload, then a single trailing XOR-checksum byte. The header
+length depends on the printer model, signalled by the byte at offset 6: `2` = M5, 64
+bytes; `1` = M5C, 24 bytes.
 
-Header (64 bytes), all fields fixed/constant except `size`:
+M5 header (64 bytes), all fields fixed/constant except `size`:
 | Offset | Size | Value |
 |---|---|---|
 | 0-1 | 2 | `"MA"` |
@@ -150,9 +152,19 @@ Header (64 bytes), all fields fixed/constant except `size`:
 | 16-52 | 37 | device GUID string (padded/truncated to 37 bytes) |
 | 53-63 | 11 | zero padding |
 
+M5C header (24 bytes): the same first 12 bytes (`"MA"`, `size`, magic `5, 1, 1, 5, 'F'`,
+packet type, packet_num), then 12 bytes whose meaning is unknown, and no time or GUID
+field. The layout follows the community `ankermake-m5-protocol` forks that support the
+M5C. Observed on a UK M5C (`V8110`, EU broker): every received frame size (57, 169, 505,
+553, 569, 1065 bytes) leaves a whole number of AES blocks after a 24-byte header and the
+checksum byte, and none does after a 64-byte one.
+
 Then the AES-CBC ciphertext, then one checksum byte such that XOR-folding **every byte of
 the complete frame** (header + ciphertext + checksum byte itself) equals 0. Decode validates
-this, and also checks header offset 6 == `2` (part of the fixed magic).
+this, and picks the header length from offset 6.
+
+Frames we send (`encode`) always use the 64-byte M5 header. Whether an M5C accepts
+commands in that form is **not confirmed**; check for a `REPLY` log line after a command.
 
 **AES parameters:** key = the device's `secret_key` (hex-decoded) — AES-128 if 16 bytes,
 AES-256 if 32; mode CBC; IV = the fixed ASCII string `"3DPrintAnkerMake"` (16 bytes, used
