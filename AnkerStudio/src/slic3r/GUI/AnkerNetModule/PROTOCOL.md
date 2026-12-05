@@ -74,6 +74,12 @@ Response: `{"code": ..., "msg": ..., "data": [ {device}, ... ]}`. Per-device fie
 discovery), `secret_key` (hex, the per-device MQTT AES key), `p2p_did` (PPPP device ID),
 `p2p_conn` (encoded relay-host list, see §4), `station_id`.
 
+`station_model` is the hardware model number and selects the GUI's device type
+(`DeviceObjectNative::deviceTypeFromModel`): `V8110` = M5C, `V7111` = multi-colour (V6),
+anything else is treated as `V8111` = M5. The type drives the device icons, whether the
+camera is offered, and the "Choose a Printer" check that the sliced G-code matches the
+printer.
+
 ### P2P credentials (dsk keys)
 
 `POST /v1/app/equipment/get_dsk_keys`, body:

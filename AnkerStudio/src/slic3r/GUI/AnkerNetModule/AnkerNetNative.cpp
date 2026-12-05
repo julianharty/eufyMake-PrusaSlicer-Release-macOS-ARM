@@ -1156,6 +1156,11 @@ std::list<DeviceObjectBasePtr> AnkerNetNativeImpl::fetchDeviceList(
         d->sn = pr.get<std::string>("station_sn", "");
         d->name = pr.get<std::string>("station_name", "");
         d->model = pr.get<std::string>("station_model", "");
+        // Without this every printer reports as an M5, so G-code sliced for an M5C is
+        // rejected in the "Choose a Printer" dialog as incompatible.
+        d->deviceType = DeviceObjectNative::deviceTypeFromModel(d->model);
+        std::fprintf(stderr, "[AnkerNetNative] station_model='%s' -> device type %d\n",
+            d->model.c_str(), static_cast<int>(d->deviceType));
         d->ipAddr = pr.get<std::string>("ip_addr", "");
         d->mqttKey = pr.get<std::string>("secret_key", "");
         d->p2pDuid = pr.get<std::string>("p2p_did", "");

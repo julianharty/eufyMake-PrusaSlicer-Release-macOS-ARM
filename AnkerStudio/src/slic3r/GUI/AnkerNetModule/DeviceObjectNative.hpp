@@ -32,7 +32,21 @@ public:
     int stationId = 0;       // station_id
     bool online = true;      // no online flag in the list API; refined via MQTT (Phase 4)
     std::atomic<bool> mqttSeen{false}; // set on the first MQTT message (logged once)
-    anker_device_type deviceType = DEVICE_V8111_TYPE; // default M5
+    anker_device_type deviceType = DEVICE_V8111_TYPE; // default M5; set from station_model
+
+    // Map the cloud's station_model (the hardware model number, e.g. "V8110") to the
+    // device type the GUI keys on: device icons, camera availability, and the check
+    // that sliced G-code targets the selected printer. Substring match, so a suffixed
+    // model string still resolves. Anything unrecognised stays an M5, which is what
+    // every printer was treated as before this mapping existed.
+    static anker_device_type deviceTypeFromModel(const std::string& stationModel)
+    {
+        if (stationModel.find("V8110") != std::string::npos)
+            return DEVICE_V8110_TYPE; // M5C
+        if (stationModel.find("V7111") != std::string::npos)
+            return DEVICE_V7111_TYPE; // multi-colour (V6)
+        return DEVICE_V8111_TYPE;     // M5
+    }
 
     // --- live status, updated from MQTT telemetry (guarded by m_liveMutex) ---
     // Temperatures are stored already scaled to whole degrees C (raw MQTT is x100).
