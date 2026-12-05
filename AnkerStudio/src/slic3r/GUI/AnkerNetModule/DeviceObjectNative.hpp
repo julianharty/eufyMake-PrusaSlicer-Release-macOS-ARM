@@ -60,6 +60,17 @@ public:
         std::lock_guard<std::mutex> l(m_liveMutex);
         m_bedCur = cur; m_bedTgt = tgt; m_hasBed = true;
     }
+    // Current temperature only, for messages that carry no target (seen on the M5C).
+    void setNozzleCurrentTemp(int cur)
+    {
+        std::lock_guard<std::mutex> l(m_liveMutex);
+        m_nozzleCur = cur; m_hasNozzle = true;
+    }
+    void setBedCurrentTemp(int cur)
+    {
+        std::lock_guard<std::mutex> l(m_liveMutex);
+        m_bedCur = cur; m_hasBed = true;
+    }
     // Print event (idle/heating/printing/paused/completed/...), from 1000 subType=1.
     void setPrintEvent(aknmt_print_event_e ev)
     {

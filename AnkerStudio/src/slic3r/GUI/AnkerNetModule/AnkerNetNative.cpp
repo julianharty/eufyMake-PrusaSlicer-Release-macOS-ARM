@@ -1493,20 +1493,32 @@ void AnkerNetNativeImpl::onMqttMessage(const std::string& topic, const std::stri
         int cmd = obj.get<int>("commandType", -1);
         switch (cmd) {
         case AKNMT_CMD_NOZZLE_TEMP: { // 1003, temps are x100
-            int cur = obj.get<int>("currentTemp", 0), tgt = obj.get<int>("targetTemp", 0);
-            dev->setNozzleTemp(cur / 100, tgt / 100);
-            if (tgt != 0)
+            // The M5C leaves targetTemp out of some notices; keep the last known target
+            // then, or the UI flickers between the target and "--".
+            int cur = obj.get<int>("currentTemp", 0);
+            auto tgt = obj.get_optional<int>("targetTemp");
+            if (tgt)
+                dev->setNozzleTemp(cur / 100, *tgt / 100);
+            else
+                dev->setNozzleCurrentTemp(cur / 100);
+            if (tgt && *tgt != 0)
                 std::fprintf(stderr, "[AnkerNetNative] STATUS nozzle cur=%d tgt=%d sn=%s topic=%s\n",
-                    cur, tgt, sn.c_str(), topic.c_str());
+                    cur, *tgt, sn.c_str(), topic.c_str());
             touched.push_back(cmd);
             break;
         }
         case AKNMT_CMD_HOTBED_TEMP: { // 1004
-            int cur = obj.get<int>("currentTemp", 0), tgt = obj.get<int>("targetTemp", 0);
-            dev->setBedTemp(cur / 100, tgt / 100);
-            if (tgt != 0)
+            // The M5C leaves targetTemp out of some notices; keep the last known target
+            // then, or the UI flickers between the target and "--".
+            int cur = obj.get<int>("currentTemp", 0);
+            auto tgt = obj.get_optional<int>("targetTemp");
+            if (tgt)
+                dev->setBedTemp(cur / 100, *tgt / 100);
+            else
+                dev->setBedCurrentTemp(cur / 100);
+            if (tgt && *tgt != 0)
                 std::fprintf(stderr, "[AnkerNetNative] STATUS bed cur=%d tgt=%d sn=%s topic=%s\n",
-                    cur, tgt, sn.c_str(), topic.c_str());
+                    cur, *tgt, sn.c_str(), topic.c_str());
             touched.push_back(cmd);
             break;
         }
