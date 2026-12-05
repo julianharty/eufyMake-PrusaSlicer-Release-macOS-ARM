@@ -21,6 +21,11 @@
   },
   {
     "type": "file",
+    "path": "../../deps/Boost/boost-clang-enum-constexpr.patch",
+    "dest": "Boost"
+  },
+  {
+    "type": "file",
     "path": "../../deps/Boost/boost-gmp-float128.patch",
     "dest": "Boost"
   },

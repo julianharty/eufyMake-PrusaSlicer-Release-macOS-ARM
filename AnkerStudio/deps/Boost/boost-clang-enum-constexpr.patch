@@ -1,0 +1,16 @@
+--- a/boost/mpl/aux_/integral_wrapper.hpp	2026-12-05 19:22:59
++++ b/boost/mpl/aux_/integral_wrapper.hpp	2026-12-05 19:23:00
+@@ -68,6 +68,13 @@
+     || (BOOST_WORKAROUND(__HP_aCC, <= 53800) && (BOOST_WORKAROUND(__hpxstd98, != 1)))
+     typedef AUX_WRAPPER_INST( BOOST_MPL_AUX_STATIC_CAST(AUX_WRAPPER_VALUE_TYPE, (N + 1)) ) next;
+     typedef AUX_WRAPPER_INST( BOOST_MPL_AUX_STATIC_CAST(AUX_WRAPPER_VALUE_TYPE, (N - 1)) ) prior;
++#elif defined(__clang__)
++    // Clang 16+ rejects casting an out-of-range value to an enumeration type in a
++    // constant expression (a hard error since Clang 20, no longer silenced by
++    // -Wno-enum-constexpr-conversion). next/prior are meaningless for enumerations,
++    // so make them the value itself there.
++    typedef AUX_WRAPPER_INST( BOOST_MPL_AUX_STATIC_CAST(AUX_WRAPPER_VALUE_TYPE, (__is_enum(AUX_WRAPPER_VALUE_TYPE) ? value : (value + 1))) ) next;
++    typedef AUX_WRAPPER_INST( BOOST_MPL_AUX_STATIC_CAST(AUX_WRAPPER_VALUE_TYPE, (__is_enum(AUX_WRAPPER_VALUE_TYPE) ? value : (value - 1))) ) prior;
+ #else
+     typedef AUX_WRAPPER_INST( BOOST_MPL_AUX_STATIC_CAST(AUX_WRAPPER_VALUE_TYPE, (value + 1)) ) next;
+     typedef AUX_WRAPPER_INST( BOOST_MPL_AUX_STATIC_CAST(AUX_WRAPPER_VALUE_TYPE, (value - 1)) ) prior;

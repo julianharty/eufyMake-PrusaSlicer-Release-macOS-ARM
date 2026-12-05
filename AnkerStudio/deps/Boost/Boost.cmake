@@ -48,6 +48,18 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     set(_boost_toolset "clang")
 endif()
 
+if (APPLE)
+    # Clang 20+ (Xcode 26+) dropped -Wno-enum-constexpr-conversion: the out-of-range enum
+    # casts in Boost 1.78's MPL integral_c are a hard error there, so fix the header itself.
+    # The patched header is installed, so everything that includes Boost gets the fix too.
+    set(_boost_enum_patch patch -p1 -i ${CMAKE_CURRENT_LIST_DIR}/boost-clang-enum-constexpr.patch)
+    if (_patch_command)
+        list(APPEND _patch_command COMMAND ${_boost_enum_patch})
+    else ()
+        set(_patch_command ${_boost_enum_patch})
+    endif ()
+endif ()
+
 message(STATUS "Deduced boost toolset: ${_boost_toolset} based on ${CMAKE_CXX_COMPILER_ID} compiler")
 
 set(_libs "")
