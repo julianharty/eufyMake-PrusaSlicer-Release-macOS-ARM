@@ -55,6 +55,8 @@ private:
     bool tlsConnect(const std::string& host, int port);
     void tlsClose();
     bool writeAll(const uint8_t* data, size_t len);
+    bool waitReadable(int ms);
+    int readSome(uint8_t* data, size_t len);
     bool readN(uint8_t* data, size_t len);
 
     bool sendConnect(const std::string& username, const std::string& password,
@@ -72,7 +74,9 @@ private:
     std::atomic<bool> m_connected{ false };
     std::atomic<bool> m_running{ false };
     std::thread m_thread;
-    std::mutex m_writeMutex;
+    // Guards every use of m_ssl (reads, writes, close): an SSL object is not safe for
+    // one thread to read while another writes. See the note in AnkerMqtt.cpp.
+    std::mutex m_ioMutex;
 
     MessageCb m_onMessage;
     uint16_t m_packetId = 1;

@@ -16,17 +16,6 @@ namespace {
 
 // --- small helpers ---------------------------------------------------------
 
-#ifdef _WIN32
-// On Windows a recv() that runs into SO_RCVTIMEO fails with WSAETIMEDOUT, which
-// OpenSSL reports as a fatal SSL_ERROR_SYSCALL rather than WANT_READ. So instead of a
-// receive timeout, wait for the socket (or already-buffered TLS data) to be readable
-// before each SSL_read. Returns false on timeout.
-bool sslReadable(SSL* ssl, int fd, int ms)
-{
-    return SSL_has_pending(ssl) || sock::waitReadable(fd, ms);
-}
-#endif
-
 std::string unhex(const std::string& h)
 {
     if (h.size() % 2)
@@ -282,8 +271,10 @@ bool AnkerMqttClient::tlsConnect(const std::string& host, int port)
         return false;
     }
 
-    // 1s read timeout so the receive loop can send keepalive pings / exit cleanly.
-    // (Windows polls with sslReadable() instead, see above.)
+    // 1s read timeout: a backstop so an SSL_read that finds only part of a TLS record
+    // cannot block for long (reads are normally preceded by waitReadable()). Not on
+    // Windows, where a recv() that runs into SO_RCVTIMEO fails with WSAETIMEDOUT and
+    // OpenSSL reports that as a fatal SSL_ERROR_SYSCALL rather than WANT_READ.
 #ifndef _WIN32
     sock::setRecvTimeout(fd, 1000);
 #endif
@@ -294,6 +285,7 @@ bool AnkerMqttClient::tlsConnect(const std::string& host, int port)
 
 void AnkerMqttClient::tlsClose()
 {
+    std::lock_guard<std::mutex> lock(m_ioMutex);
     if (m_ssl) {
         SSL_shutdown(m_ssl);
         SSL_free(m_ssl);
@@ -309,9 +301,20 @@ void AnkerMqttClient::tlsClose()
     }
 }
 
+// Threading: an OpenSSL SSL object must not be used by two threads at once, and that
+// includes one thread reading while another writes. The receive loop reads on its own
+// thread while publish() is called from the GUI and worker threads, so every SSL_* call
+// goes through m_ioMutex. Without it, a publish made while the receive loop was waiting
+// for data reset the state OpenSSL uses to classify the read's timeout, the timeout was
+// reported as a fatal error, and the connection was dropped about a second after the
+// publish. To keep publishes from queueing behind an idle reader, the wait for incoming
+// data happens outside the lock (waitReadable) and the lock is held only for the read.
+
 bool AnkerMqttClient::writeAll(const uint8_t* data, size_t len)
 {
-    std::lock_guard<std::mutex> lock(m_writeMutex);
+    std::lock_guard<std::mutex> lock(m_ioMutex);
+    if (!m_ssl)
+        return false;
     size_t sent = 0;
     while (sent < len) {
         int n = SSL_write(m_ssl, data + sent, static_cast<int>(len - sent));
@@ -326,29 +329,48 @@ bool AnkerMqttClient::writeAll(const uint8_t* data, size_t len)
     return true;
 }
 
+// Waits up to `ms` for something to read: TLS data OpenSSL has already buffered, or
+// bytes on the socket. Returns false on timeout.
+bool AnkerMqttClient::waitReadable(int ms)
+{
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_ioMutex);
+        if (!m_ssl || SSL_has_pending(m_ssl))
+            return true; // let the read report a closed connection
+        fd = m_fd;
+    }
+    return sock::waitReadable(fd, ms);
+}
+
+// One SSL_read. Returns the bytes read (> 0), 0 if nothing was available after all
+// (try again), or -1 if the connection failed.
+int AnkerMqttClient::readSome(uint8_t* data, size_t len)
+{
+    std::lock_guard<std::mutex> lock(m_ioMutex);
+    if (!m_ssl)
+        return -1;
+    int n = SSL_read(m_ssl, data, static_cast<int>(len));
+    if (n > 0)
+        return n;
+    int err = SSL_get_error(m_ssl, n);
+    return (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) ? 0 : -1;
+}
+
 bool AnkerMqttClient::readN(uint8_t* data, size_t len)
 {
     size_t got = 0;
     while (got < len) {
-#ifdef _WIN32
-        if (!sslReadable(m_ssl, m_fd, 1000)) {
-            if (!m_running.load() && !m_connected.load())
-                return false;
-            continue; // read timeout mid-packet; keep waiting
-        }
-#endif
-        int n = SSL_read(m_ssl, data + got, static_cast<int>(len - got));
+        int n = waitReadable(1000) ? readSome(data + got, len - got) : 0;
         if (n > 0) {
             got += static_cast<size_t>(n);
             continue;
         }
-        int err = SSL_get_error(m_ssl, n);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            if (!m_running.load() && !m_connected.load())
-                return false;
-            continue; // read timeout mid-packet; keep waiting
-        }
-        return false;
+        if (n < 0)
+            return false;
+        if (!m_running.load() && !m_connected.load())
+            return false;
+        // nothing yet mid-packet; keep waiting
     }
     return true;
 }
@@ -387,17 +409,13 @@ bool AnkerMqttClient::readPacket(uint8_t& type, std::vector<uint8_t>& body)
     body.clear();
 
     uint8_t first = 0;
-#ifdef _WIN32
-    if (!sslReadable(m_ssl, m_fd, 1000))
+    if (!waitReadable(1000))
         return true; // timeout, type stays 0
-#endif
-    int n = SSL_read(m_ssl, &first, 1);
-    if (n <= 0) {
-        int err = SSL_get_error(m_ssl, n);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-            return true; // timeout, type stays 0
+    int n = readSome(&first, 1);
+    if (n == 0)
+        return true; // nothing after all, type stays 0
+    if (n < 0)
         return false;
-    }
 
     // remaining length varint
     size_t remaining = 0, multiplier = 1;
@@ -486,7 +504,16 @@ bool AnkerMqttClient::publish(const std::string& topic, const std::string& paylo
 
 void AnkerMqttClient::loop()
 {
+    // We ping every 30s and the broker answers each ping, so a link that delivers
+    // nothing at all for well over two ping intervals is dead even though the socket
+    // has reported no error. That is what a laptop waking from sleep, a Wi-Fi change or
+    // a NAT timeout looks like, and without this check the client would sit on the
+    // dead socket indefinitely.
+    const auto kPingEvery = std::chrono::seconds(30);
+    const auto kDeadAfter = std::chrono::seconds(75);
+
     auto lastPing = std::chrono::steady_clock::now();
+    auto lastRx = lastPing;
 
     while (m_running.load()) {
         uint8_t type = 0;
@@ -496,6 +523,10 @@ void AnkerMqttClient::loop()
             m_connected.store(false);
             break;
         }
+
+        auto now = std::chrono::steady_clock::now();
+        if (type != 0)
+            lastRx = now; // any packet, PINGRESP included
 
         if (type != 0 && (type & 0xF0) == 0x30) {
             // PUBLISH: topic (len-prefixed), then payload (QoS 0 -> no packet id).
@@ -511,9 +542,20 @@ void AnkerMqttClient::loop()
             }
         }
 
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - lastPing).count() >= 30) {
-            sendPingReq();
+        if (now - lastRx >= kDeadAfter) {
+            std::fprintf(stderr,
+                "[AnkerMqtt] receive loop: nothing from the broker for %llds, treating the connection as lost\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - lastRx).count()));
+            m_connected.store(false);
+            break;
+        }
+
+        if (now - lastPing >= kPingEvery) {
+            if (!sendPingReq()) {
+                std::fprintf(stderr, "[AnkerMqtt] receive loop: ping failed, connection lost\n");
+                m_connected.store(false);
+                break;
+            }
             lastPing = now;
         }
     }
