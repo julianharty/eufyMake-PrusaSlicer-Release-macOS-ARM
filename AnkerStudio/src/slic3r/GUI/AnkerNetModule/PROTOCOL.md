@@ -112,6 +112,52 @@ profile picture after login.
 - MQTT 3.1.1. CONNECT: username = `"eufy_" + user_id`, password = **the user's plain email address** (not the auth token), client ID = `eufypc_<first 8 chars of user_id>_<hex(time^pid)>`, keepalive = 60s, clean session.
 - Client sends a PING roughly every 30s to keep the connection alive.
 
+### Keeping the connection up
+
+- **One thread at a time on the TLS session.** The receive loop reads on its own thread
+  while commands are published from the GUI and worker threads. OpenSSL does not allow one
+  thread to read an `SSL` object while another writes it, so `AnkerMqttClient` takes one
+  mutex (`m_ioMutex`) around every `SSL_*` call and waits for incoming data outside it.
+  Before this, a publish made while the receive loop was idle made the loop's next read
+  timeout look like a fatal error, and the client dropped its own connection about a
+  second later (reproduced on Linux with OpenSSL 3.0.13: 5 out of 5, against a local test
+  broker; not confirmed on macOS).
+- **Dead links.** The broker answers every PING. If nothing at all arrives for 75s the
+  receive loop treats the connection as lost, even though the socket reported no error.
+  That is what a laptop waking from sleep or a Wi-Fi change looks like.
+- **Reconnect.** A watchdog thread in `AnkerNetNativeImpl` checks every 2s. When the
+  connection is down it reconnects, resubscribes and re-sends the status query, retrying
+  after 5s, 10s, 20s, 40s, then every 60s. Logout drops the connection.
+
+### Is the printer switched on?
+
+Nothing says so directly: the device list has no online flag and a printer that is off is
+simply silent. An idle printer can be quiet too, so silence alone proves nothing. The
+watchdog therefore asks (`DeviceLiveness.hpp` holds the rules, with the clock passed in so
+they can be tested without a broker):
+
+- Any frame on a printer's topics counts as proof of life, decodable or not.
+- Not heard since we started watching (app start, reconnect, newly added): send the
+  status query (`1027` on `/query`) every 5s; offline after 15s of silence.
+- Heard before: after 20s of silence send the query, repeat every 10s; offline after 45s.
+- Offline: keep asking every 15s; the first frame brings it back.
+- A printer is only marked offline after at least two queries went unanswered, and never
+  while the broker connection is down (then there is no evidence either way and the last
+  verdict stands).
+- Each change of verdict fires the device-list update, which makes the GUI switch between
+  the device page and the offline page and updates the "Choose a Printer" dialog's state.
+
+This rests on one assumption: **a switched-on printer answers the status query when
+idle.** For the M5 that follows from the startup query this module has always sent (its
+reply carries the state an idle printer does not push). On an M5C (`V8110`, EU broker)
+an idle, switched-on printer answered the startup query and stayed online for the
+several minutes it was watched (5 December 2026). Switching that printer off marked it
+offline, and switching it on again brought it back, with the GUI following both. A
+dropped broker connection has not yet been tried against the real broker.
+
+A device-list refresh no longer discards what is known about a printer: an unchanged
+printer keeps its object, and a changed one inherits the previous object's live state.
+
 ### Topics
 
 Subscribed per device SN:
@@ -188,6 +234,12 @@ across ~90 seconds of manual retries before one actually got a reply from the pr
 mitigation (not a fix — this is a protocol limitation, not a bug in our client), print-control
 commands are sent 3 times over ~800ms from a background thread (`sendGcodeReliably`/
 `sendCommandReliably` in `DeviceObjectNative.hpp`) as cheap redundancy.
+
+Later finding: at least part of this was a bug in our client after all. A publish made
+while the receive loop was idle could make the client drop its own connection (see
+"Keeping the connection up"), after which every command was discarded locally with
+`publish dropped (offline)` until something reconnected. Whether the resend is still
+needed now that this is fixed has not been re-tested.
 
 ### Command types (`commandType`)
 

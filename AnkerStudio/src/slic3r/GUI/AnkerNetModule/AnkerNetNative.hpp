@@ -2,13 +2,17 @@
 #define ANKER_NET_NATIVE_HPP
 
 #include "Interface Files/AnkerNetBase.h"
+#include "DeviceLiveness.hpp"
 #include <atomic>
+#include <condition_variable>
 #include <ctime>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 
 #include <boost/property_tree/ptree_fwd.hpp>
 
@@ -29,6 +33,8 @@ class DeviceObjectNative;
 class AnkerNetNativeImpl : public AnkerNetBase
 {
 public:
+    ~AnkerNetNativeImpl();
+
     bool Init(AnkerNetInitPara para) override;
     bool IsInit() override;
     void UnInit() override;
@@ -145,13 +151,22 @@ private:
     std::list<DeviceObjectBasePtr> fetchDeviceList(
         const std::string& authToken, const std::string& userId, const std::string& baseUrl) const;
 
+    // Replaces m_devices with a freshly fetched list. A printer whose details are
+    // unchanged keeps its existing object (the GUI holds pointers to it); a changed one
+    // inherits the old object's live state. Either way a refresh no longer blanks the
+    // temperatures and progress, or resets the online verdict.
+    void adoptDeviceList(std::list<DeviceObjectBasePtr> fetched);
+
     // MQTT monitoring (Phase 4): connect to the broker and subscribe to each
-    // device's status topics. onMqttMessage decrypts + dispatches telemetry.
+    // device's status topics. onMqttMessage decrypts + dispatches telemetry. Safe to
+    // call repeatedly: while connected it only subscribes printers added since.
     void startMonitoring();
     void onMqttMessage(const std::string& topic, const std::string& payload);
     // Frames + encrypts a JSON payload and publishes it to /device/maker/<sn><suffix>.
-    void publishFramed(const std::string& sn, const std::string& json,
-        const std::string& topicSuffix) const;
+    // Returns true if it was handed to a connected broker (QoS 0: no delivery guarantee).
+    // `routine` publishes (the watchdog's status queries) are not logged.
+    bool publishFramed(const std::string& sn, const std::string& json,
+        const std::string& topicSuffix, bool routine = false) const;
     // Frames + encrypts a JSON command and publishes it to the device's command
     // topic. Looked up by sn for the per-device AES key. Safe no-op if offline.
     void publishCommand(const std::string& sn, const std::string& json) const;
@@ -193,9 +208,39 @@ private:
     sendSigToUpdateDevice_T m_updateDeviceCb;
     std::atomic<bool> m_refreshing{ false };
 
-    // MQTT client + the per-device status callback the UI registers.
-    std::unique_ptr<AnkerMqttClient> m_mqtt;
+    // MQTT client + the per-device status callback the UI registers. The pointer is
+    // swapped on reconnect while other threads publish, so it is guarded by m_mqttMutex
+    // and users take a copy (mqttClient()) instead of touching m_mqtt directly.
+    mutable std::mutex m_mqttMutex;
+    std::shared_ptr<AnkerMqttClient> m_mqtt;
+    std::set<std::string> m_subscribedSns; // printers subscribed on m_mqtt
+    std::shared_ptr<AnkerMqttClient> mqttClient() const;
+    void dropMqttClient();
     std::atomic<bool> m_mqttStarting{ false };
+
+    // Online/offline verdict per printer (see DeviceLiveness.hpp), by serial number.
+    // Guarded by m_livenessMutex, which is only ever taken last (never while calling out).
+    struct Watch {
+        liveness::State state;
+        bool replyLogged = false; // the first status reply is logged in full, once
+    };
+    std::mutex m_livenessMutex;
+    std::map<std::string, Watch> m_watch;
+    // Records a frame from the printer; flips it back online if it was offline.
+    void noteDeviceHeard(const std::shared_ptr<DeviceObjectNative>& dev);
+    void notifyDeviceListChanged();
+
+    // Watchdog: one thread that, every couple of seconds, reconnects a lost broker
+    // connection (with backoff) and runs the liveness check for each printer.
+    std::thread m_watchdog;
+    std::mutex m_watchdogMutex;
+    std::condition_variable m_watchdogCv;
+    bool m_watchdogStop = false;    // guarded by m_watchdogMutex
+    bool m_watchdogStarted = false; // guarded by m_watchdogMutex
+    void startWatchdog();
+    void stopWatchdog();
+    void watchdogLoop();
+    void checkLiveness(int64_t nowMs);
     sendSigToUpdateDeviceStatus_T m_updateStatusCb;
     std::string m_clientGuid; // sender guid stamped into outgoing MA frames
 

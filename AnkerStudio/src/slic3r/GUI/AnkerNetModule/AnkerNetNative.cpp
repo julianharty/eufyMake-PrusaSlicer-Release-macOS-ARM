@@ -5,6 +5,7 @@
 #include "AnkerH264Decoder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -107,6 +108,20 @@ std::string url_decode(const std::string& in)
 }
 
 // Random RFC-4122-ish v4 UUID string (36 chars), used as the outgoing frame guid.
+// Milliseconds on the monotonic clock; the time base for liveness and reconnect backoff.
+int64_t monotonicMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Broker reconnect backoff: first retry quickly, then back off so a long outage does
+// not turn into a connect attempt every few seconds.
+const int64_t kReconnectMinMs = 5000;
+const int64_t kReconnectMaxMs = 60000;
+// Status query; the printer answers on /query/reply. Also used as the liveness probe.
+const char* const kStatusQuery = "{\"commandType\":1027}";
+
 std::string makeGuid()
 {
     static const char* hexd = "0123456789abcdef";
@@ -146,6 +161,11 @@ std::string formatEpochLocal(long long epochSeconds)
 
 bool AnkerNetNativeImpl::Init(AnkerNetInitPara para)
 {
+    {
+        // Allow the watchdog to start again after an UnInit().
+        std::lock_guard<std::mutex> lock(m_watchdogMutex);
+        m_watchdogStop = false;
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_dataDir = para.dataDir;
     m_resourcesDir = para.resourcesDir;
@@ -163,8 +183,16 @@ bool AnkerNetNativeImpl::IsInit()
 
 void AnkerNetNativeImpl::UnInit()
 {
+    stopWatchdog();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_init = false;
+}
+
+AnkerNetNativeImpl::~AnkerNetNativeImpl()
+{
+    // Stop the threads that call back into this object before its members go away.
+    stopWatchdog();
+    dropMqttClient();
 }
 
 void AnkerNetNativeImpl::ResetLanguage(std::string /*country*/, std::string /*language*/) {}
@@ -449,6 +477,12 @@ void AnkerNetNativeImpl::logout()
         std::lock_guard<std::mutex> lock(m_deviceMutex);
         m_devices.clear();
     }
+    // The broker session belongs to the account that just logged out.
+    dropMqttClient();
+    {
+        std::lock_guard<std::mutex> lock(m_livenessMutex);
+        m_watch.clear();
+    }
 }
 
 void AnkerNetNativeImpl::logoutToServer()
@@ -478,10 +512,10 @@ void AnkerNetNativeImpl::AsyRefreshDeviceList()
     std::thread([this, authToken, userId, baseUrl]() {
         std::list<DeviceObjectBasePtr> devices = fetchDeviceList(authToken, userId, baseUrl);
 
+        adoptDeviceList(std::move(devices));
         sendSigToUpdateDevice_T cb;
         {
             std::lock_guard<std::mutex> lock(m_deviceMutex);
-            m_devices = std::move(devices);
             cb = m_updateDeviceCb;
         }
         m_refreshing = false;
@@ -516,11 +550,11 @@ void AnkerNetNativeImpl::AsyOneKeyPrint()
 
         std::list<DeviceObjectBasePtr> devices = fetchDeviceList(authToken, userId, baseUrl);
 
+        if (!devices.empty())
+            adoptDeviceList(std::move(devices));
         sendShowDeviceListDialog_T showCb;
         {
             std::lock_guard<std::mutex> lock(m_deviceMutex);
-            if (!devices.empty())
-                m_devices = std::move(devices);
             showCb = m_showDeviceListCb;
         }
 
@@ -529,6 +563,47 @@ void AnkerNetNativeImpl::AsyOneKeyPrint()
         if (showCb)
             showCb();
     }).detach();
+}
+
+void AnkerNetNativeImpl::adoptDeviceList(std::list<DeviceObjectBasePtr> fetched)
+{
+    const int64_t now = monotonicMs();
+    std::lock_guard<std::mutex> lock(m_deviceMutex);
+
+    for (auto& entry : fetched) {
+        auto fresh = std::static_pointer_cast<DeviceObjectNative>(entry);
+        for (const auto& existing : m_devices) {
+            auto old = std::static_pointer_cast<DeviceObjectNative>(existing);
+            if (!old || old->sn != fresh->sn)
+                continue;
+            if (old->sameIdentity(*fresh))
+                entry = existing; // nothing changed: keep the object the GUI already holds
+            else
+                fresh->copyLiveStateFrom(*old);
+            break;
+        }
+    }
+
+    {
+        // Carry each printer's verdict over; start watching new ones; forget removed ones.
+        std::lock_guard<std::mutex> watchLock(m_livenessMutex);
+        std::map<std::string, Watch> kept;
+        for (const auto& entry : fetched) {
+            auto dev = std::static_pointer_cast<DeviceObjectNative>(entry);
+            auto it = m_watch.find(dev->sn);
+            if (it != m_watch.end()) {
+                kept[dev->sn] = it->second;
+            } else {
+                Watch w;
+                liveness::onWatchStart(w.state, now);
+                kept[dev->sn] = w;
+            }
+            dev->online = kept[dev->sn].state.online;
+        }
+        m_watch.swap(kept);
+    }
+
+    m_devices = std::move(fetched);
 }
 
 std::list<DeviceObjectBasePtr> AnkerNetNativeImpl::GetDeviceList() const
@@ -1232,23 +1307,42 @@ std::string makeClientId(const std::string& userId)
 }
 } // namespace
 
+std::shared_ptr<AnkerMqttClient> AnkerNetNativeImpl::mqttClient() const
+{
+    std::lock_guard<std::mutex> lock(m_mqttMutex);
+    return m_mqtt;
+}
+
+void AnkerNetNativeImpl::dropMqttClient()
+{
+    std::shared_ptr<AnkerMqttClient> old;
+    {
+        std::lock_guard<std::mutex> lock(m_mqttMutex);
+        old = std::move(m_mqtt);
+        m_subscribedSns.clear();
+    }
+    // Destroyed here, outside the lock: the destructor joins the client's receive thread.
+}
+
 void AnkerNetNativeImpl::startMonitoring()
 {
-    // Only one connect attempt at a time; skip if already connected.
-    if (m_mqtt && m_mqtt->isConnected())
-        return;
+    startWatchdog();
+
+    // Only one connect attempt at a time.
     bool expected = false;
     if (!m_mqttStarting.compare_exchange_strong(expected, true))
         return;
+    struct ClearFlag {
+        std::atomic<bool>& flag;
+        ~ClearFlag() { flag = false; }
+    } clearStarting{ m_mqttStarting };
 
     std::string userId, email;
     bool eu = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_login.logined) {
-            m_mqttStarting = false;
+        if (!m_login.logined)
             return;
-        }
         userId = m_login.user_id;
         email = m_login.email;
         // ab_code is the account's country (e.g. "PL"), not its region, so pick the broker
@@ -1266,14 +1360,46 @@ void AnkerNetNativeImpl::startMonitoring()
                 sns.push_back(d->GetSn());
         }
     }
-    if (sns.empty()) {
-        m_mqttStarting = false;
+    if (sns.empty())
+        return;
+
+    auto subscribeDevice = [](AnkerMqttClient& client, const std::string& sn) {
+        client.subscribe("/phone/maker/" + sn + "/notice");
+        client.subscribe("/phone/maker/" + sn + "/command/reply");
+        client.subscribe("/phone/maker/" + sn + "/query/reply");
+        std::fprintf(stderr, "[AnkerNetNative] subscribed device %s\n", sn.c_str());
+    };
+    // Ask a device for a full status snapshot so state the idle /notice omits (e.g.
+    // z-offset) arrives on /query/reply. It doubles as the first liveness probe.
+    auto queryStatus = [this](const std::string& sn) {
+        if (!publishFramed(sn, kStatusQuery, "/query"))
+            return;
+        std::lock_guard<std::mutex> lock(m_livenessMutex);
+        auto it = m_watch.find(sn);
+        if (it != m_watch.end())
+            liveness::onProbeSent(it->second.state, monotonicMs());
+    };
+
+    if (auto current = mqttClient(); current && current->isConnected()) {
+        // Already connected: just pick up printers that appeared since.
+        std::vector<std::string> added;
+        {
+            std::lock_guard<std::mutex> lock(m_mqttMutex);
+            for (const auto& sn : sns) {
+                if (m_subscribedSns.insert(sn).second)
+                    added.push_back(sn);
+            }
+        }
+        for (const auto& sn : added) {
+            subscribeDevice(*current, sn);
+            queryStatus(sn);
+        }
         return;
     }
 
     const std::string host = eu ? "make-mqtt-eu.ankermake.com" : "make-mqtt.ankermake.com";
 
-    auto client = std::make_unique<AnkerMqttClient>();
+    auto client = std::make_shared<AnkerMqttClient>();
     {
         // Pin the broker's own self-signed certificate, shipped in the app resources.
         std::string resourcesDir;
@@ -1297,29 +1423,38 @@ void AnkerNetNativeImpl::startMonitoring()
 
     if (!client->connect(host, 8789, "eufy_" + userId, email, makeClientId(userId))) {
         std::fprintf(stderr, "[AnkerNetNative] MQTT connect failed\n");
-        m_mqttStarting = false;
         return;
     }
 
-    for (const auto& sn : sns) {
-        client->subscribe("/phone/maker/" + sn + "/notice");
-        client->subscribe("/phone/maker/" + sn + "/command/reply");
-        client->subscribe("/phone/maker/" + sn + "/query/reply");
-        std::fprintf(stderr, "[AnkerNetNative] subscribed device %s\n", sn.c_str());
+    for (const auto& sn : sns)
+        subscribeDevice(*client, sn);
+
+    // What each printer said on the previous connection says nothing about now: watch
+    // afresh from this moment (the verdict itself is kept until proven otherwise).
+    {
+        const int64_t now = monotonicMs();
+        std::lock_guard<std::mutex> lock(m_livenessMutex);
+        for (const auto& sn : sns)
+            liveness::onWatchStart(m_watch[sn].state, now);
     }
+
     client->startLoop();
 
-    m_mqtt = std::move(client);
-    m_mqttStarting = false;
+    std::shared_ptr<AnkerMqttClient> previous;
+    {
+        std::lock_guard<std::mutex> lock(m_mqttMutex);
+        previous = std::move(m_mqtt);
+        m_mqtt = client;
+        m_subscribedSns = std::set<std::string>(sns.begin(), sns.end());
+    }
+    previous.reset(); // joins the dead client's receive thread, outside the lock
 
-    // Ask each device for a full status snapshot so state the idle /notice omits
-    // (e.g. z-offset) arrives on /query/reply.
     for (const auto& sn : sns)
-        publishFramed(sn, "{\"commandType\":1027}", "/query");
+        queryStatus(sn);
 }
 
-void AnkerNetNativeImpl::publishFramed(const std::string& sn, const std::string& json,
-    const std::string& topicSuffix) const
+bool AnkerNetNativeImpl::publishFramed(const std::string& sn, const std::string& json,
+    const std::string& topicSuffix, bool routine) const
 {
     std::string keyHex;
     {
@@ -1331,9 +1466,11 @@ void AnkerNetNativeImpl::publishFramed(const std::string& sn, const std::string&
             }
         }
     }
-    if (keyHex.empty() || !m_mqtt || !m_mqtt->isConnected()) {
-        std::fprintf(stderr, "[AnkerNetNative] publish dropped (offline) sn=%s\n", sn.c_str());
-        return;
+    const std::shared_ptr<AnkerMqttClient> client = mqttClient();
+    if (keyHex.empty() || !client || !client->isConnected()) {
+        if (!routine)
+            std::fprintf(stderr, "[AnkerNetNative] publish dropped (offline) sn=%s\n", sn.c_str());
+        return false;
     }
 
     std::string guid;
@@ -1344,11 +1481,159 @@ void AnkerNetNativeImpl::publishFramed(const std::string& sn, const std::string&
 
     std::string frame = mqttframe::encode(json, keyHex, guid);
     if (frame.empty())
-        return;
+        return false;
 
-    m_mqtt->publish("/device/maker/" + sn + topicSuffix, frame);
-    std::fprintf(stderr, "[AnkerNetNative] published sn=%s topic=%s json=%s\n",
-        sn.c_str(), topicSuffix.c_str(), json.c_str());
+    if (!client->publish("/device/maker/" + sn + topicSuffix, frame))
+        return false;
+    if (!routine)
+        std::fprintf(stderr, "[AnkerNetNative] published sn=%s topic=%s json=%s\n",
+            sn.c_str(), topicSuffix.c_str(), json.c_str());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog: broker reconnect + printer online/offline
+// ---------------------------------------------------------------------------
+
+void AnkerNetNativeImpl::startWatchdog()
+{
+    std::lock_guard<std::mutex> lock(m_watchdogMutex);
+    if (m_watchdogStarted || m_watchdogStop)
+        return;
+    m_watchdogStarted = true;
+    m_watchdog = std::thread(&AnkerNetNativeImpl::watchdogLoop, this);
+}
+
+void AnkerNetNativeImpl::stopWatchdog()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_watchdogMutex);
+        m_watchdogStop = true; // also keeps a late startMonitoring() from restarting it
+    }
+    m_watchdogCv.notify_all();
+    if (m_watchdog.joinable())
+        m_watchdog.join();
+    std::lock_guard<std::mutex> lock(m_watchdogMutex);
+    m_watchdogStarted = false;
+}
+
+void AnkerNetNativeImpl::watchdogLoop()
+{
+    int64_t nextReconnectMs = 0;
+    int64_t backoffMs = kReconnectMinMs;
+
+    std::unique_lock<std::mutex> lock(m_watchdogMutex);
+    while (!m_watchdogStop) {
+        m_watchdogCv.wait_for(lock, std::chrono::seconds(2));
+        if (m_watchdogStop)
+            break;
+        lock.unlock();
+
+        bool logined = false;
+        {
+            std::lock_guard<std::mutex> l(m_mutex);
+            logined = m_login.logined;
+        }
+        bool haveDevices = false;
+        {
+            std::lock_guard<std::mutex> l(m_deviceMutex);
+            haveDevices = !m_devices.empty();
+        }
+        const int64_t now = monotonicMs();
+        const std::shared_ptr<AnkerMqttClient> client = mqttClient();
+
+        if (logined && haveDevices) {
+            if (client && client->isConnected()) {
+                backoffMs = kReconnectMinMs;
+                nextReconnectMs = 0;
+                checkLiveness(now);
+            } else if (!m_mqttStarting.load() && now >= nextReconnectMs) {
+                // Without a broker there is no evidence either way, so the printers
+                // keep their last verdict until the connection is back.
+                std::fprintf(stderr,
+                    "[AnkerNetNative] broker connection is down; connecting (retry in %llds if this fails)\n",
+                    static_cast<long long>(backoffMs / 1000));
+                nextReconnectMs = now + backoffMs;
+                backoffMs = std::min(backoffMs * 2, kReconnectMaxMs);
+                // connect() can block for a long time on a dead network; keep it off
+                // this thread so shutdown never waits on it.
+                std::thread([this]() { startMonitoring(); }).detach();
+            }
+        }
+
+        lock.lock();
+    }
+}
+
+void AnkerNetNativeImpl::checkLiveness(int64_t nowMs)
+{
+    std::vector<std::shared_ptr<DeviceObjectNative>> devs;
+    {
+        std::lock_guard<std::mutex> lock(m_deviceMutex);
+        for (const auto& d : m_devices) {
+            if (d)
+                devs.push_back(std::static_pointer_cast<DeviceObjectNative>(d));
+        }
+    }
+
+    bool changed = false;
+    for (const auto& dev : devs) {
+        liveness::Action action = liveness::Action::None;
+        {
+            std::lock_guard<std::mutex> lock(m_livenessMutex);
+            auto it = m_watch.find(dev->sn);
+            if (it == m_watch.end())
+                continue; // not adopted yet
+            action = liveness::decide(it->second.state, nowMs);
+            if (action == liveness::Action::MarkOffline)
+                it->second.state.online = false;
+        }
+
+        if (action == liveness::Action::Probe) {
+            if (publishFramed(dev->sn, kStatusQuery, "/query", true)) {
+                std::lock_guard<std::mutex> lock(m_livenessMutex);
+                auto it = m_watch.find(dev->sn);
+                if (it != m_watch.end())
+                    liveness::onProbeSent(it->second.state, nowMs);
+            }
+        } else if (action == liveness::Action::MarkOffline) {
+            dev->online = false;
+            changed = true;
+            std::fprintf(stderr,
+                "[AnkerNetNative] printer %s is not answering status queries; marked offline\n",
+                dev->sn.c_str());
+        }
+    }
+
+    if (changed)
+        notifyDeviceListChanged();
+}
+
+void AnkerNetNativeImpl::noteDeviceHeard(const std::shared_ptr<DeviceObjectNative>& dev)
+{
+    bool cameBack = false;
+    {
+        std::lock_guard<std::mutex> lock(m_livenessMutex);
+        auto it = m_watch.find(dev->sn);
+        if (it != m_watch.end())
+            cameBack = liveness::onHeard(it->second.state, monotonicMs());
+    }
+    dev->online = true;
+    if (cameBack) {
+        std::fprintf(stderr, "[AnkerNetNative] printer %s is back online\n", dev->sn.c_str());
+        notifyDeviceListChanged();
+    }
+}
+
+void AnkerNetNativeImpl::notifyDeviceListChanged()
+{
+    sendSigToUpdateDevice_T cb;
+    {
+        std::lock_guard<std::mutex> lock(m_deviceMutex);
+        cb = m_updateDeviceCb;
+    }
+    if (cb)
+        cb();
 }
 
 void AnkerNetNativeImpl::publishCommand(const std::string& sn, const std::string& json) const
@@ -1448,6 +1733,10 @@ void AnkerNetNativeImpl::onMqttMessage(const std::string& topic, const std::stri
     if (!dev)
         return;
 
+    // Any frame on the printer's own topics proves it is switched on and connected,
+    // whether or not we can decode it.
+    noteDeviceHeard(dev);
+
     std::string json = mqttframe::decode(payload, dev->mqttKey);
     if (json.empty()) {
         // format = header byte 6 (2 = M5, 1 = M5C); an unfamiliar value here means a
@@ -1458,11 +1747,23 @@ void AnkerNetNativeImpl::onMqttMessage(const std::string& topic, const std::stri
         return;
     }
 
-    // Log command/query replies (low volume) so uncertain command formats -- z-offset
-    // scaling, extrude flag values -- can be refined against the real printer.
+    // Log command/query replies so uncertain command formats -- z-offset scaling,
+    // extrude flag values -- can be refined against the real printer. Status-query
+    // replies arrive every few seconds from an idle printer (they are the liveness
+    // probe's answer), so only the first one per printer is logged.
     if (topic.find("/reply") != std::string::npos) {
-        std::fprintf(stderr, "[AnkerNetNative] REPLY sn=%s topic=%s json=%s\n",
-            sn.c_str(), topic.c_str(), json.c_str());
+        bool log = true;
+        if (topic.find("/query/reply") != std::string::npos) {
+            std::lock_guard<std::mutex> lock(m_livenessMutex);
+            auto it = m_watch.find(sn);
+            if (it != m_watch.end()) {
+                log = !it->second.replyLogged;
+                it->second.replyLogged = true;
+            }
+        }
+        if (log)
+            std::fprintf(stderr, "[AnkerNetNative] REPLY sn=%s topic=%s json=%s\n",
+                sn.c_str(), topic.c_str(), json.c_str());
     }
 
     pt::ptree root;
@@ -1476,7 +1777,6 @@ void AnkerNetNativeImpl::onMqttMessage(const std::string& topic, const std::stri
     if (!dev->mqttSeen.exchange(true))
         std::fprintf(stderr, "[AnkerNetNative] first MQTT message sn=%s topic=%s\n",
             sn.c_str(), topic.c_str());
-    dev->online = true;
 
     // /notice payloads are a JSON array of {"commandType":N,...}; /command/reply and
     // /query/reply are a single such object. Normalize to a list of objects.

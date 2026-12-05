@@ -6,6 +6,7 @@ add_library(AnkerNetNative SHARED
     AnkerNetNative.hpp
     AnkerNetNative.cpp
     DeviceObjectNative.hpp
+    DeviceLiveness.hpp
     AnkerMqtt.hpp
     AnkerMqtt.cpp
     AnkerPppp.hpp

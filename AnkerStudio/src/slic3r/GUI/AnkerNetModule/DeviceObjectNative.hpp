@@ -30,7 +30,10 @@ public:
     std::string p2pKey;      // dsk_key (PPPP key, from get_dsk_keys; used in Phase 3)
     std::string p2pConn;     // p2p_conn init-string -> relay server hosts (remote/WAN)
     int stationId = 0;       // station_id
-    bool online = true;      // no online flag in the list API; refined via MQTT (Phase 4)
+    // No online flag in the list API. Optimistic until MQTT says otherwise: set by
+    // AnkerNetNativeImpl from the liveness verdict (see DeviceLiveness.hpp). Atomic
+    // because the GUI thread reads it while the MQTT and watchdog threads write it.
+    std::atomic<bool> online{true};
     std::atomic<bool> mqttSeen{false}; // set on the first MQTT message (logged once)
     anker_device_type deviceType = DEVICE_V8111_TYPE; // default M5; set from station_model
 
@@ -46,6 +49,44 @@ public:
         if (stationModel.find("V7111") != std::string::npos)
             return DEVICE_V7111_TYPE; // multi-colour (V6)
         return DEVICE_V8111_TYPE;     // M5
+    }
+
+    // True when `other` describes the same printer with the same connection details,
+    // i.e. a device-list refresh brought nothing new and the existing object can stay.
+    bool sameIdentity(const DeviceObjectNative& other) const
+    {
+        return sn == other.sn && name == other.name && model == other.model &&
+            ipAddr == other.ipAddr && mqttKey == other.mqttKey && p2pDuid == other.p2pDuid &&
+            p2pKey == other.p2pKey && p2pConn == other.p2pConn && stationId == other.stationId &&
+            deviceType == other.deviceType && m_userId == other.m_userId &&
+            m_userName == other.m_userName;
+    }
+
+    // Takes over everything learned from telemetry by `other`, the object this one
+    // replaces after a device-list refresh, so a refresh does not blank the display.
+    void copyLiveStateFrom(const DeviceObjectNative& other)
+    {
+        if (&other == this)
+            return;
+        online = other.online.load();
+        mqttSeen = other.mqttSeen.load();
+        std::scoped_lock l(m_liveMutex, other.m_liveMutex);
+        m_nozzleCur = other.m_nozzleCur; m_nozzleTgt = other.m_nozzleTgt;
+        m_bedCur = other.m_bedCur; m_bedTgt = other.m_bedTgt;
+        m_hasNozzle = other.m_hasNozzle; m_hasBed = other.m_hasBed;
+        m_progress = other.m_progress;
+        m_printEvent = other.m_printEvent;
+        m_zOffset = other.m_zOffset;
+        m_extrusionValue = other.m_extrusionValue;
+        m_printFile = other.m_printFile;
+        m_filamentTotal = other.m_filamentTotal;
+        m_filamentUnit = other.m_filamentUnit;
+        m_timeLeftSec = other.m_timeLeftSec;
+        m_elapsedSec = other.m_elapsedSec;
+        m_realSpeed = other.m_realSpeed;
+        m_currentLayer = other.m_currentLayer; m_totalLayer = other.m_totalLayer;
+        m_taskId = other.m_taskId;
+        m_jobEndedFailed = other.m_jobEndedFailed;
     }
 
     // --- live status, updated from MQTT telemetry (guarded by m_liveMutex) ---
