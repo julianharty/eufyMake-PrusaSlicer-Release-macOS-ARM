@@ -157,14 +157,17 @@ packet type, packet_num), then 12 bytes whose meaning is unknown, and no time or
 field. The layout follows the community `ankermake-m5-protocol` forks that support the
 M5C. Observed on a UK M5C (`V8110`, EU broker): every received frame size (57, 169, 505,
 553, 569, 1065 bytes) leaves a whole number of AES blocks after a 24-byte header and the
-checksum byte, and none does after a 64-byte one.
+checksum byte, and none does after a 64-byte one. Decoding with the 24-byte header was
+confirmed against that printer on 5 December 2026 (status, temperatures, job progress).
 
 Then the AES-CBC ciphertext, then one checksum byte such that XOR-folding **every byte of
 the complete frame** (header + ciphertext + checksum byte itself) equals 0. Decode validates
 this, and picks the header length from offset 6.
 
-Frames we send (`encode`) always use the 64-byte M5 header. Whether an M5C accepts
-commands in that form is **not confirmed**; check for a `REPLY` log line after a command.
+Frames we send (`encode`) always use the 64-byte M5 header. An M5C accepts that form:
+confirmed on an M5C (`V8110`, EU broker) on 5 December 2026 for the `1027` status query,
+pause and resume (`1008`), and setting the nozzle and bed targets (`1003`/`1004` with the
+`1043` G-code; the replies carried the new `targetTemp`). Stop is still untested on an M5C.
 
 **AES parameters:** key = the device's `secret_key` (hex-decoded) — AES-128 if 16 bytes,
 AES-256 if 32; mode CBC; IV = the fixed ASCII string `"3DPrintAnkerMake"` (16 bytes, used
