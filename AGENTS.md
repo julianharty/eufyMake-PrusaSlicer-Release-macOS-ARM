@@ -186,6 +186,10 @@ through to nothing (uninitialised widgets, missing return values, empty paths). 
 - Logs: `gh run view <id> --repo artur9010/eufyMake-PrusaSlicer-Release-Linux --log-failed`.
   The top-level annotation (`xvfb-run failed with exit code 1`) is meaningless; grep the
   log for `Error`/`failed` to find the real cause.
+- If the x86_64 Flatpak job dies within a few minutes with `Failed to update org.gnome.Sdk:
+  Invalid cross-device link` followed by an `xvfb-run` segfault (exit code 139), it is a
+  runner glitch in the SDK update, before any of our code is built. Seen once in four runs
+  in December 2026: re-run the failed job (`gh run rerun <id> --failed`).
 
 ## Known upstream behaviour (not Linux bugs)
 
