@@ -79,7 +79,7 @@ inline Action decide(const State& s, int64_t nowMs, const Timing& t = Timing())
     const bool heard = s.lastHeardMs != 0 && s.lastHeardMs >= s.watchingSinceMs;
     const int64_t silentFor = nowMs - (heard ? s.lastHeardMs : s.watchingSinceMs);
     const int64_t sinceProbe = s.lastProbeMs == 0
-        ? std::numeric_limits<int64_t>::max() : nowMs - s.lastProbeMs;
+        ? (std::numeric_limits<int64_t>::max)() : nowMs - s.lastProbeMs;
 
     if (!s.online)
         return sinceProbe >= t.offlineProbeEveryMs ? Action::Probe : Action::None;

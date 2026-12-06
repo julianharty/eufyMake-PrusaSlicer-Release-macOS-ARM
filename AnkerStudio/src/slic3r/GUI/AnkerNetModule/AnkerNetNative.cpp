@@ -1554,7 +1554,8 @@ void AnkerNetNativeImpl::watchdogLoop()
                     "[AnkerNetNative] broker connection is down; connecting (retry in %llds if this fails)\n",
                     static_cast<long long>(backoffMs / 1000));
                 nextReconnectMs = now + backoffMs;
-                backoffMs = std::min(backoffMs * 2, kReconnectMaxMs);
+                // Parenthesised: <windows.h> defines min/max as macros in this file.
+                backoffMs = (std::min)(backoffMs * 2, kReconnectMaxMs);
                 // connect() can block for a long time on a dead network; keep it off
                 // this thread so shutdown never waits on it.
                 std::thread([this]() { startMonitoring(); }).detach();
